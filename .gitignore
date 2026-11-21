@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.venv/
+venv/
+.idea/
+.vscode/
+
+# large or generated files
+data/*
+!data/README.md
+!data/splits.json
+results/*
+!results/README.md
+*.pt
+*.safetensors

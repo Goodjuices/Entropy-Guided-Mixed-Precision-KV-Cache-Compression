@@ -1,0 +1,5 @@
+torch>=2.2
+transformers>=4.53,<5
+numpy
+pytest
+tqdm
