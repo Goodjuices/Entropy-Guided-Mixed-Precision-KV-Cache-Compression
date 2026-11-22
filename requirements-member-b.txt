@@ -1,0 +1,7 @@
+# Tested on Python 3.12, macOS ARM64; choose the matching CUDA wheel on Linux.
+# This is a reproducible Part B overlay, leaving the team's requirements untouched.
+torch==2.7.1
+transformers==4.54.1
+numpy==1.26.2
+pytest==8.3.5
+huggingface-hub==0.34.3
