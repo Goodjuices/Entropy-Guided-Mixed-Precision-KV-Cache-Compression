@@ -1,6 +1,7 @@
 """Task 2: relative quantization error on real Qwen KV, plus max |K| per channel (outlier channels).
 
 Usage (Colab / laptop GPU):
+    python scripts/quant_error.py --data data/passage_retrieval_en.jsonl --example 0 --layers 0 13 27
     python scripts/quant_error.py --prompt-file prompt.txt --layers 0 13 27
     python scripts/quant_error.py --synthetic            # no model: checks that the script itself runs
 
@@ -9,23 +10,35 @@ Prints a markdown table (paste into docs/quant_error.md) and saves docs/key_chan
 apart in position (what per-channel grouping sees after eviction): it quantizes the subset as one matrix.
 """
 import argparse
+import sys, pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from kvcomp.quant import fake_quant
 
-
 def rel_err(x, y):
     return ((y.float() - x.float()).norm() / x.float().norm()).item()
 
 
-def load_kv(model_name, prompt_file, max_tokens):
+def prompt_ids(tok, a):
+    """Real LongBench example via B's prompt builder (chat template, no truncation), or a raw text file."""
+    if a.data:
+        from run_full_cache import build_input_ids, load_examples   # scripts/ is on sys.path
+        ex = load_examples(a.data)[a.example]
+        print(f"example {a.example}: _id={ex['_id']}, answer={ex['answers']}")
+        ids = build_input_ids(tok, ex)
+        return ids["input_ids"] if not torch.is_tensor(ids) else ids
+    text = open(a.prompt_file, encoding="utf-8").read()
+    return tok(text, return_tensors="pt").input_ids[:, :a.max_tokens]
+
+
+def load_kv(model_name, a):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float16).cuda().eval()
-    text = open(prompt_file, encoding="utf-8").read()
-    ids = tok(text, return_tensors="pt").input_ids[:, :max_tokens].cuda()
+    ids = prompt_ids(tok, a).cuda()
     with torch.no_grad():
         out = model(ids, use_cache=True, logits_to_keep=1)   # last-position logits only (R4)
     cache = out.past_key_values
@@ -47,15 +60,19 @@ def synthetic_kv(n_layers=4, n_tokens=1000, heads=2, d=128):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
-    ap.add_argument("--prompt-file")
-    ap.add_argument("--max-tokens", type=int, default=10000)
+    ap.add_argument("--data", help="LongBench jsonl, e.g. data/passage_retrieval_en.jsonl (preferred)")
+    ap.add_argument("--example", type=int, default=0, help="row index in --data")
+    ap.add_argument("--prompt-file", help="raw text instead of --data (no chat template)")
+    ap.add_argument("--max-tokens", type=int, default=10000, help="truncation, --prompt-file only")
     ap.add_argument("--layers", type=int, nargs="*", default=[0, 13, 27])
     ap.add_argument("--stride", type=int, default=8, help="k for the scattered-token experiment")
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--out-png", default="docs/key_channel_max.png")
     a = ap.parse_args()
 
-    kv, n = synthetic_kv() if a.synthetic else load_kv(a.model, a.prompt_file, a.max_tokens)
+    if not a.synthetic and not (a.data or a.prompt_file):
+        ap.error("give --data, --prompt-file or --synthetic")
+    kv, n = synthetic_kv() if a.synthetic else load_kv(a.model, a)
     layers = [l for l in a.layers if l < len(kv)] or [0]
     print(f"prompt tokens: {n}; layers: {layers}\n")
     print("| layer | tensor | bits | grouping | rel. error (mean over heads) |")
