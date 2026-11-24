@@ -3,6 +3,7 @@
 Usage (Colab / laptop GPU):
     python scripts/quant_error.py --data data/passage_retrieval_en.jsonl --example 0 --layers 0 13 27
     python scripts/quant_error.py --prompt-file prompt.txt --layers 0 13 27
+    python scripts/quant_error.py --data data/passage_retrieval_en.jsonl --bits 8 4 2 --group-sizes 32 64   # + task 5
     python scripts/quant_error.py --synthetic            # no model: checks that the script itself runs
 
 Prints a markdown table (paste into docs/quant_error.md) and saves docs/key_channel_max.png.
@@ -16,6 +17,7 @@ import torch
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from kvcomp.bytes import bits_per_number
 from kvcomp.quant import fake_quant
 
 def rel_err(x, y):
@@ -66,6 +68,8 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=10000, help="truncation, --prompt-file only")
     ap.add_argument("--layers", type=int, nargs="*", default=[0, 13, 27])
     ap.add_argument("--stride", type=int, default=8, help="k for the scattered-token experiment")
+    ap.add_argument("--bits", type=int, nargs="+", default=[8, 4], help="add 2 for the optional INT2 tier")
+    ap.add_argument("--group-sizes", type=int, nargs="+", default=[32], help="e.g. 32 64 (task 5)")
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--out-png", default="docs/key_channel_max.png")
     a = ap.parse_args()
@@ -74,16 +78,19 @@ def main():
         ap.error("give --data, --prompt-file or --synthetic")
     kv, n = synthetic_kv() if a.synthetic else load_kv(a.model, a)
     layers = [l for l in a.layers if l < len(kv)] or [0]
-    print(f"prompt tokens: {n}; layers: {layers}\n")
-    print("| layer | tensor | bits | grouping | rel. error (mean over heads) |")
-    print("|---|---|---|---|---|")
+    print(f"prompt tokens: {n}; layers: {layers}")
+    amax = max(max(K.abs().max().item(), V.abs().max().item()) for K, V in kv)
+    print(f"max |K|, |V| over all layers: {amax:.1f} (FP16 scale / zero point overflow above 65504)\n")
+    print("| layer | tensor | bits | group | grouping | bits per number | rel. error (mean over heads) |")
+    print("|---|---|---|---|---|---|---|")
     for li in layers:
         K, V = kv[li]
         for name, T in (("K", K), ("V", V)):
-            for bits in (8, 4):
-                for axis in ("token", "channel"):
-                    e = sum(rel_err(T[h], fake_quant(T[h], bits, 32, axis)) for h in range(T.shape[0])) / T.shape[0]
-                    print(f"| {li} | {name} | INT{bits} | per-{axis} | {e:.4f} |")
+            for bits in a.bits:
+                for gs in a.group_sizes:
+                    for axis in ("token", "channel"):
+                        e = sum(rel_err(T[h], fake_quant(T[h], bits, gs, axis)) for h in range(T.shape[0])) / T.shape[0]
+                        print(f"| {li} | {name} | INT{bits} | {gs} | per-{axis} | {bits_per_number(bits, gs):.3f} | {e:.4f} |")
 
     print(f"\nKeys, per-channel INT4: adjacent tokens vs every {a.stride}-th token (same number of tokens)")
     print("| layer | adjacent | scattered |")
