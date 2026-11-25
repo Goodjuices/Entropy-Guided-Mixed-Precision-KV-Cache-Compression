@@ -1,5 +1,11 @@
 # Member B baseline checks
 
+**November 24 update:** The missing C split and evaluation code have now been
+integrated. C reports 200/200 full-cache successes and 7/20 tuning correctness
+(35%). See [current Part B status](member_b_status.md) for attribution, evidence
+limits, and the team handoff. The measurements and missing-file statements
+below describe the original November 22 B audit.
+
 This note covers full-cache inference, the project SnapKV baseline, and the
 observation-window audit. No Member A/C/D source files were changed. The
 optional `kvcomp/member_b_attention.py` and scripts/tests here belong to B.
