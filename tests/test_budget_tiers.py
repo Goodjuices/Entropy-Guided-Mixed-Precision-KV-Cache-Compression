@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from kvcomp.budget import allocate_budgets
-from kvcomp.bytes import cost_units
+from kvcomp.bytes import cost_units, exact_tier_units
 from kvcomp.config import make_config
 from kvcomp.tiers import tier_counts, units_used
 
@@ -97,3 +97,16 @@ def test_presets():
     assert make_config("a_plus_b", budget_per_head=1024).budget_per_head == 1024
     with pytest.raises(ValueError):
         make_config("b_only", shares=(0.5, 0.5, 0.5))
+
+
+@pytest.mark.parametrize("budget, counts", [(444, (222, 195, 352)), (956, (478, 423, 764))])
+def test_exact_mixed_tiers_pay_partial_key_groups(budget, counts):
+    shares = (0.5, 0.25, 0.25)
+    averaged = tier_counts(budget, 10_000, shares)
+    assert units_used(*averaged, head_dim=128) > budget
+    exact = tier_counts(budget, 10_000, shares, head_dim=128)
+    assert exact == counts
+    assert units_used(*exact, head_dim=128) <= budget
+    for bits, share, n in zip((16, 8, 4), shares, exact):
+        assert exact_tier_units(n, bits, 128) <= share * budget
+        assert exact_tier_units(n + 1, bits, 128) > share * budget

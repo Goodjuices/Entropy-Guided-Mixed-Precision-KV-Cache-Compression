@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 
 from .attention import STATE, _repeat_kv, kvcomp_attention
-from .scoring import window_scores
 
 ATTN_NAME = 'kvcomp_b_chunked'
 
@@ -30,8 +29,7 @@ def chunked_attention(module, query, key, value, attention_mask, dropout=0.0,
     groups = query.shape[1] // key.shape[1]
     scale = scaling if scaling is not None else query.shape[-1] ** -0.5
     if STATE.mode == 'capture':
-        w = min(STATE.window, n)
-        STATE.raw_scores[module.layer_idx] = window_scores(query[:, :, -w:], key, groups, scale)
+        STATE.capture(module.layer_idx, query, key, groups, scale)
     k, v = _repeat_kv(key, groups), _repeat_kv(value, groups)
     result = torch.empty_like(query)
     cols = torch.arange(n, device=query.device)

@@ -13,8 +13,9 @@ sys.path.insert(0, str(ROOT))
 
 from eval.data import load_examples, load_split
 from eval.metrics import retrieval_score
-from eval.prompt import MAX_NEW_TOKENS, build_input_ids
+from eval.prompt import MAX_NEW_TOKENS, build_input_ids, instruction_span
 from kvcomp import PRESETS, make_config
+from kvcomp.bytes import pair_bytes
 from scripts.run_full_cache import fingerprint
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -73,7 +74,12 @@ def main(argv=None):
     parser.add_argument("--data", type=Path, default=ROOT / "data/passage_retrieval_en.jsonl")
     parser.add_argument("--splits", type=Path, default=ROOT / "data/splits.json")
     parser.add_argument("--budget", type=int, default=512)
-    parser.add_argument("--window", type=int, default=32)
+    parser.add_argument("--window", type=int, default=32,
+                        help="Number of protected suffix tokens and default number of scoring Queries")
+    parser.add_argument("--score-window", choices=("tail", "instruction"), default="tail",
+                        help="Score with the final window or with the official answer instruction")
+    parser.add_argument("--budget-accounting", choices=("exact", "averaged"), default="exact",
+                        help="Include partial Key group metadata, or reproduce the original average-cost model")
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--device", choices=("cpu", "cuda", "mps"))
     parser.add_argument("--model", default=MODEL)
@@ -85,6 +91,8 @@ def main(argv=None):
         parser.error("Invalid budget, window or chunk size")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.score_window == "instruction" and args.method == "full":
+        parser.error("Instruction scoring applies to compressed methods")
     if args.alpha is not None and args.method not in ("a_only", "a_plus_b"):
         parser.error("--alpha is only used by entropy-budget methods")
     if args.alpha is not None and not 0 <= args.alpha < float("inf"):
@@ -98,7 +106,8 @@ def main(argv=None):
     from kvcomp.runner import generate, pick_device
 
     selected = load_split(args.splits, load_examples(args.data), args.split)[:args.limit]
-    overrides = dict(budget_per_head=args.budget, window=args.window)
+    overrides = dict(budget_per_head=args.budget, window=args.window,
+                     exact_budget=args.budget_accounting == "exact")
     if args.alpha is not None:
         overrides["alpha"] = args.alpha
     cfg = make_config(args.method, **overrides)
@@ -106,6 +115,9 @@ def main(argv=None):
     rev = args.revision or (REVISION if args.model == MODEL else "main")
     config = AutoConfig.from_pretrained(args.model, revision=rev)
     revision = getattr(config, "_commit_hash", None) or rev
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    unit = pair_bytes(head_dim)
+    n_heads = config.num_hidden_layers * config.num_key_value_heads
     files = [Path(__file__), *sorted((ROOT / "eval").glob("*.py")),
              *sorted((ROOT / "kvcomp").glob("*.py"))]
     metadata = {
@@ -115,6 +127,7 @@ def main(argv=None):
         "split": args.split, "selected_ids": [row["_id"] for row in selected],
         "max_new_tokens": MAX_NEW_TOKENS, "prefill_chunk_size": args.prefill_chunk_size,
         "config": json.loads(json.dumps(cfg.to_dict())),
+        "score_window": args.score_window, "budget_accounting": args.budget_accounting,
         "source_sha256": {str(f.relative_to(ROOT)): hashlib.sha256(f.read_bytes()).hexdigest()
                           for f in files},
     }
@@ -136,7 +149,9 @@ def main(argv=None):
             raise ValueError(f"{example['_id']} exceeds model context; prompt length {length}")
         if cfg.enabled and min(length, cfg.n_sink + cfg.window) > cfg.budget_per_head:
             raise ValueError("Protected positions exceed the budget")
-        pred, stats = generate(model, tok, ids, cfg, max_new_tokens=MAX_NEW_TOKENS)
+        span = instruction_span(tok, example, ids) if args.score_window == "instruction" else None
+        pred, stats = generate(model, tok, ids, cfg, max_new_tokens=MAX_NEW_TOKENS,
+                               observation_span=span, measure_kv_storage=True)
         if stats["n_input_tokens"] != length or stats.get("over_budget"):
             raise ValueError(f"Input length or KV budget mismatch for {example['_id']}")
         return {
@@ -145,6 +160,13 @@ def main(argv=None):
             "pred": pred, "n_input_tokens": length, "ttft_s": stats["ttft_s"],
             "byte_ratio": stats["byte_ratio"] if cfg.enabled else 1.0,
             "kept_tokens_per_head": stats["kept_tokens_per_head"] if cfg.enabled else length,
+            "score_window": args.score_window if cfg.enabled else None,
+            "scoring_query_tokens": (span[1]-span[0] if span else min(length, cfg.window)) if cfg.enabled else None,
+            "budget_accounting": args.budget_accounting if cfg.enabled else None,
+            "estimated_prefill_kv_bytes": round(stats.get("used_units", n_heads * length) * unit),
+            "prefill_kv_byte_limit": stats.get("budget_units") * unit if cfg.enabled else None,
+            "prefill_kv_storage_bytes": stats["prefill_kv_storage_bytes"],
+            "tier_tokens": stats.get("tier_tokens"),
         }
 
     evaluate(args.out, selected, metadata, predict)

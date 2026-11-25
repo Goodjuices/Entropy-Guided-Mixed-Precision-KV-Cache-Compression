@@ -90,20 +90,36 @@ def _sync(device):
         torch.mps.synchronize()
 
 
+def _prefill_storage_bytes(cache, layers):
+    sizes = {}
+    for layer in range(layers):
+        for tensor in layer_kv(cache, layer):
+            storage = tensor.untyped_storage()
+            sizes[(tensor.device, storage.data_ptr())] = storage.nbytes()
+    return sum(sizes.values())
+
+
 @torch.no_grad()
-def generate(model, tok, input_ids, cfg, max_new_tokens=32):
-    """Greedy generation for ONE prompt. input_ids: [1, N]. Returns (text, stats)."""
+def generate(model, tok, input_ids, cfg, max_new_tokens=32, *,
+             observation_span=None, measure_kv_storage=False):
+    """Greedy generation for one prompt. An optional [start, end) span selects scoring Queries."""
     if input_ids.shape[0] != 1:
         raise ValueError("batch size must be 1")
     device = model.device
     input_ids = input_ids.to(device)
     n = input_ids.shape[1]
+    if observation_span is not None:
+        start, end = observation_span
+        if not cfg.enabled or not 0 <= start < end <= n:
+            raise ValueError("Observation span must fit inside a compressed prompt")
+
     stats = {"method": cfg.method, "n_input_tokens": n}
     eos = _eos_ids(model, tok)
 
     try:
         STATE.reset()
         STATE.window = cfg.window
+        STATE.observation_span = observation_span
         STATE.mode = "capture" if cfg.enabled else "off"
 
         _sync(device)
@@ -120,13 +136,17 @@ def generate(model, tok, input_ids, cfg, max_new_tokens=32):
                     "Load the model with load_model() or attn_implementation='kvcomp'.")
             raw = [STATE.raw_scores[i] for i in range(n_layers)]
             STATE.raw_scores = {}
-            precision, plan_stats = build_plan(raw, cfg)
+            head_dim = layer_kv(cache, 0)[0].shape[-1] if cfg.exact_budget else None
+            precision, plan_stats = build_plan(raw, cfg, head_dim=head_dim)
             apply_plan(cache, precision, cfg)
             STATE.keep = {i: p > 0 for i, p in enumerate(precision)}
             STATE.mode = "masked"
             stats.update(plan_stats)
         else:
             STATE.mode = "off"
+        if measure_kv_storage:
+            stats["prefill_kv_storage_bytes"] = _prefill_storage_bytes(
+                cache, model.config.num_hidden_layers)
         _sync(device)
         stats["ttft_s"] = time.perf_counter() - t0      # prefill + compression
 

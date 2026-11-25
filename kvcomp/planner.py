@@ -24,16 +24,28 @@ def _layout(n_tokens, window, n_sink):
 
 
 @torch.no_grad()
-def build_plan(raw_scores, cfg):
+def build_plan(raw_scores, cfg, *, head_dim=None):
     """
     Args:
         raw_scores: list (one per layer) of float tensors [H_kv, N] from scoring.window_scores.
         cfg:        CompressConfig.
+        head_dim:   KV vector length when exact packed bytes are requested.
 
     Returns:
         precision: list of int8 tensors [H_kv, N] (on the same device as the scores).
         stats:     dict with budget use, tokens per tier, entropies and budgets per head.
     """
+    if cfg.exact_budget:
+        if head_dim is None or head_dim < 1:
+            raise ValueError("Exact budget requires the KV head dimension")
+        if any(cfg.shares[1:]):
+            if (cfg.key_quant_axis, cfg.value_quant_axis) != ("channel", "token"):
+                raise ValueError("Exact budget requires per-channel Keys and per-token Values")
+            if cfg.group_size < 1 or head_dim % cfg.group_size:
+                raise ValueError("Quantization group size must divide the KV head dimension")
+    else:
+        head_dim = None
+
     n_layers = len(raw_scores)
     h_kv, n = raw_scores[0].shape
     device = raw_scores[0].device
@@ -59,7 +71,8 @@ def build_plan(raw_scores, cfg):
             pooled = pool_scores(raw.float(), cfg.pool_kernel)[:, c0:c1]
             order = torch.argsort(pooled, dim=-1, descending=True) + c0          # [H, n_cand]
             for h in range(h_kv):
-                n16, n8, n4 = tier_counts(alloc[l, h], n_cand, cfg.shares, cfg.group_size)
+                n16, n8, n4 = tier_counts(
+                    alloc[l, h], n_cand, cfg.shares, cfg.group_size, head_dim=head_dim)
                 counts[l, h] = (n16, n8, n4)
                 prec[h, order[h, :n16]] = 16
                 prec[h, order[h, n16:n16 + n8]] = 8
@@ -67,7 +80,8 @@ def build_plan(raw_scores, cfg):
         precision.append(prec)
 
     used = n_layers * h_kv * n_protect + sum(
-        units_used(*counts[l, h], cfg.group_size) for l in range(n_layers) for h in range(h_kv))
+        units_used(*counts[l, h], cfg.group_size, head_dim=head_dim)
+        for l in range(n_layers) for h in range(h_kv))
     kept = n_layers * h_kv * n_protect + counts.sum()
     stats = {
         "n_tokens": n,

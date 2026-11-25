@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Member C · 精确 KV 字节预算实验</title>
+<style>
+body{margin:0;background:#f2f5f2;color:#223238;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1080px;margin:auto;padding:clamp(18px,5vw,54px) 24px 72px}
+h1{font-size:clamp(30px,4vw,45px);line-height:1.2;margin:7px 0 14px}h2{font-size:23px;line-height:1.35;margin:0 0 12px}
+p{margin:10px 0}section{background:#fff;border:1px solid #d6e1db;border-radius:10px;margin:22px 0;padding:clamp(14px,3vw,30px)}
+a{color:#176071}.muted{color:#475b63;font-size:14px}.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:9px 12px;text-align:right;border-bottom:1px solid #dce5df}
+th:first-child{text-align:left}thead{background:#e4eee9}.highlight{background:#e8f4ed}
+li+li{margin-top:10px}pre{padding:13px 15px;background:#edf3f0;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body><main>
+<header>
+<p class="muted">ELEC576 · LongBench PassageRetrieval-en · Member C</p>
+<h1>精确 KV 字节预算下的准确率</h1>
+<p>同一批 20 道调参题，使用 Qwen2.5-1.5B-Instruct。四种压缩方法都以 31 个答题指令 token 打分，固定保留开头 4 个位置和末尾 64 个位置。</p>
+</header>
+<section>
+<h2>五种方法对比</h2>
+<div class="scroll"><table>
+<thead><tr><th rowspan="2" scope="col">方法</th><th colspan="2" scope="colgroup">512 档 · 14 MiB</th><th colspan="2" scope="colgroup">1,024 档 · 28 MiB</th></tr>
+<tr><th scope="col">正确率</th><th scope="col">平均 KV 字节数</th><th scope="col">正确率</th><th scope="col">平均 KV 字节数</th></tr></thead>
+<tbody>
+<tr><th scope="row">Full FP16</th><td>7/20（35%）</td><td>344.76 MiB</td><td>7/20（35%）</td><td>344.76 MiB</td></tr>
+<tr><th scope="row">SnapKV</th><td>7/20（35%）</td><td>14.000 MiB</td><td>7/20（35%）</td><td>28.000 MiB</td></tr>
+<tr><th scope="row">A-only · 熵预算</th><td>6/20（30%）</td><td>13.986 MiB</td><td>7/20（35%）</td><td>27.986 MiB</td></tr>
+<tr><th scope="row">B-only · 混合精度</th><td>7/20（35%）</td><td>13.962 MiB</td><td>7/20（35%）</td><td>27.989 MiB</td></tr>
+<tr class="highlight"><th scope="row">A+B · 熵预算与混合精度</th><td>9/20（45%）</td><td>13.972 MiB</td><td>7/20（35%）</td><td>27.972 MiB</td></tr>
+</tbody></table></div>
+<p class="muted">Full FP16 是共享的完整缓存基线。表中压缩方法的字节数是紧凑存储下的 prompt KV 数据与量化元数据估算。当前模拟运行中的实测常驻 KV 平均仍为 344.76 MiB。</p>
+<p>精确计费的 160 条压缩预测全部通过各自的预算上限。在 14 MiB 档，A+B 答对 9/20，和 B-only、A-only 的双侧精确 McNemar 检验分别为 <var>p</var> = 0.625、0.375。28 MiB 档四种压缩方法答对了同样的 7 题。这些结果用于调参，正式比较使用固定的 180 道留出题。</p>
+</section>
+<section>
+<h2>这一版本更正了什么？</h2>
+<ol>
+<li><strong>给每个量化组计入完整元数据。</strong> Key 按通道、Value 按 token 分组，每组最多 32 个值。最后一组 Key 即使没填满，也计入一份 FP16 scale 和 zero point。分档时就依据精确成本挑选位置。</li>
+<li><strong>统一全模型字节上限。</strong> 每个 head 的一个 FP16 KV 对为 512 字节，全模型共 56 个 KV head 实例，两档分别为 14 和 28 MiB。所有方法先扣除保护位置，分档取整后记录实际用掉的估算字节。</li>
+<li><strong>把打分范围和保护长度独立设置。</strong> 本轮用官方答题指令的 31 个 Query 打分，仍保护末尾 64 个位置。这样四种方法在同一输入和同一打分规则下比较。</li>
+<li><strong>同时记录估算和实测。</strong> 逐题记录预算上限、各精度保留位置数、估算 prompt KV 字节数，以及实测的 KV 张量存储。</li>
+</ol>
+<p>按旧的平均成本，14 MiB 档的 B-only 在 20/20 题都超预算，每题超 42 KiB。修正后，每个 head 的保留数由 842 降到 837，准确率维持 7/20。A+B 在该档修正前后都答对 9/20，其中一题由对变错、另一题由错变对。</p>
+</section>
+<section>
+<h2>复现实验</h2>
+<p>使用仓库固定的 <code>tune</code> 划分。以下示例为 A+B 的 512 档，精确预算核算已作为评估脚本默认值。</p>
+<pre><code>python scripts/run_eval.py --method a_plus_b --alpha 0.5 --budget 512 --window 64 --score-window instruction --budget-accounting exact --split tune --device cuda --out results/a_plus_b_exact_512.jsonl</code></pre>
+<p class="muted">模型 revision <code>989aa7980e4cf806f80c7fef2b1adb7bc71aa306</code>。FP16，greedy decoding，最多生成 32 token，prefill 分块为 128。熵方法 α = 0.5，精度档字节份额为 50% / 25% / 25%。</p>
+<p><a href="member_c_evaluation.md">原实验记录</a> · <a href="https://github.com/Goodjuices/Entropy-Guided-Mixed-Precision-KV-Cache-Compression/pull/2">Member D 的字节核算说明</a></p>
+</section>
+</main></body></html>

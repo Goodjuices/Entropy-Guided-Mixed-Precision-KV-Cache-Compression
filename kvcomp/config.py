@@ -21,6 +21,7 @@ class CompressConfig:
     group_size: int = 32                  # quantization group size
     key_quant_axis: str = "channel"       # Keys: per-channel groups (KIVI)
     value_quant_axis: str = "token"       # Values: per-token groups
+    exact_budget: bool = False           # charge metadata for partial Key groups
 
     def __post_init__(self):
         if self.pool_kernel % 2 != 1:
