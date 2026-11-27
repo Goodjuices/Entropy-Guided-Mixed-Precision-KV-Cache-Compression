@@ -39,8 +39,12 @@ def prompt_ids(tok, a):
 def load_kv(model_name, a):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=torch.float16).cuda().eval()
-    ids = prompt_ids(tok, a).cuda()
+    # FP16 on a GPU (as in the real runs); FP32 on a CPU, where FP16 matmuls are slow or unsupported.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    print(f"device: {device}, dtype: {dtype}")
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device).eval()
+    ids = prompt_ids(tok, a).to(device)
     with torch.no_grad():
         out = model(ids, use_cache=True, logits_to_keep=1)   # last-position logits only (R4)
     cache = out.past_key_values
@@ -102,6 +106,16 @@ def main():
         sub = [K[h, ::a.stride][:m] for h in range(K.shape[0])]
         es = sum(rel_err(s, fake_quant(s, 4, 32, "channel")) for s in sub) / len(sub)
         print(f"| {li} | {ea:.4f} | {es:.4f} |")
+
+    print("\nKey outlier channels: top-5 channels by max |K| (median channel max for reference)")
+    print("| layer | KV head | top-5 channels (max abs K) | median channel max |")
+    print("|---|---|---|---|")
+    for li in layers:
+        mx = kv[li][0].abs().amax(dim=1)                      # [heads, d]
+        for h in range(mx.shape[0]):
+            v, idx = mx[h].topk(5)
+            top = ", ".join(f"{int(i)} ({x:.1f})" for i, x in zip(idx, v))
+            print(f"| {li} | {h} | {top} | {mx[h].median().item():.2f} |")
 
     fig, axs = plt.subplots(1, len(layers), figsize=(4 * len(layers), 3), squeeze=False)
     for ax, li in zip(axs[0], layers):
