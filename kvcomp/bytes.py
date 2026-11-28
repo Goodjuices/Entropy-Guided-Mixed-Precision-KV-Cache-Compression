@@ -32,3 +32,22 @@ def pair_bytes(head_dim: int) -> int:
 
 def full_cache_units(n_layers: int, n_kv_heads: int, n_tokens: int) -> int:
     return n_layers * n_kv_heads * n_tokens
+
+def exact_tier_units(n_tokens: int, precision: int, head_dim: int = 128, group_size: int = 32) -> float:
+    """Exact cost (relative to FP16 pairs) of `n_tokens` tokens of one head stored at `precision`,
+    counting the FP16 scale + zero point of every group that really exists.
+
+    Values are quantized per token (head_dim/group_size groups per token). Keys are quantized per channel
+    (groups of `group_size` tokens per channel), so a tier whose size is not a multiple of `group_size`
+    pays for one partly filled group per channel. `cost_units(p) * n_tokens` ignores that.
+    """
+    if n_tokens == 0:
+        return 0.0
+    if precision == 16:
+        return float(n_tokens)
+    if head_dim % group_size:
+        raise ValueError("head_dim must be divisible by group_size")
+    n_groups_k = head_dim * -(-n_tokens // group_size)          # ceil(n / g) groups per channel
+    n_groups_v = n_tokens * (head_dim // group_size)
+    bits = 2 * n_tokens * head_dim * precision + (n_groups_k + n_groups_v) * META_BITS_PER_GROUP
+    return bits / (2 * head_dim * 16)
