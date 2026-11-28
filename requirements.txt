@@ -5,3 +5,4 @@ pytest
 tqdm
 scipy
 filelock
+huggingface-hub==0.34.3
