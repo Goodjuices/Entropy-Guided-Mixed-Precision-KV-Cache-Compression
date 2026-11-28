@@ -68,7 +68,7 @@ def build_plan(raw_scores, cfg, *, head_dim=None):
         prec[:, :c0] = 16
         prec[:, c1:] = 16
         if n_cand > 0:
-            pooled = pool_scores(raw.float(), cfg.pool_kernel)[:, c0:c1]
+            pooled = pool_scores(raw[:, c0:c1].float(), cfg.pool_kernel)
             order = torch.argsort(pooled, dim=-1, descending=True) + c0          # [H, n_cand]
             for h in range(h_kv):
                 n16, n8, n4 = tier_counts(

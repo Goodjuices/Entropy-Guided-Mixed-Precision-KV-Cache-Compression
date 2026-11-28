@@ -229,3 +229,10 @@ run has **not** been completed. Keep its status separate from the successful
 The real SnapKV pilot also completed without truncation or OOM at window=64,
 budget=512: 74.50 s TTFT, 3.36 s decode, 85.24 s total. It retained 512 FP16 pairs per head, using 28672/28672 budget units (4.46% of full prefill KV bytes). Its answer was `Paragraph 1` (incorrect for this example).
 These are feasibility checks, not final benchmark results.
+
+## Update (Member A, Nov 27, 2026)
+
+The planner now max-pools only inside the candidate range `[n_sink, N - w)`, as reference SnapKV does.
+Protected sinks and observation-window tokens no longer raise the scores of neighbouring candidates.
+`tests/test_snapkv.py::test_observation_window_does_not_leak_into_candidates` checks this.
+All earlier tuning numbers (C's reports) were produced before this change and must be re-run.

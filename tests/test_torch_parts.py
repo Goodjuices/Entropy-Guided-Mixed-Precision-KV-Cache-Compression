@@ -138,3 +138,16 @@ def test_fake_quant_constant_and_odd_sizes(axis, n):
         assert torch.isfinite(y).all()
     const = torch.full((n, 64), 0.37).half()
     assert torch.equal(fake_quant(const, 4, 32, axis), const)
+
+def test_pooling_does_not_leak_from_protected_tokens():
+    # candidates all score 0 except one in the middle; protected tokens score 1
+    n, window, sinks = 100, 16, 4
+    raw = torch.zeros(1, n)
+    raw[0, :sinks] = 1.0
+    raw[0, -window:] = 1.0
+    raw[0, 50] = 0.5
+    cfg = make_config("snapkv", budget_per_head=sinks + window + 7, window=window)
+    [prec], _ = build_plan([raw], cfg)
+    kept = (prec[0, sinks:n - window] > 0).nonzero().squeeze(-1) + sinks
+    # the 7 kept candidates are the pooled neighbourhood of position 50, not the boundary tokens
+    assert kept.tolist() == list(range(47, 54))

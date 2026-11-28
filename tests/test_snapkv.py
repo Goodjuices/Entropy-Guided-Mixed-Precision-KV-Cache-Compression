@@ -48,8 +48,8 @@ def test_reference_attention_and_selection(seed):
     assert torch.equal(precision[0] > 0, expected)
 
 
-def test_observation_window_can_change_boundary_selection():
-    """Document existing planner behavior without silently changing A's code."""
+def test_observation_window_does_not_leak_into_candidates():
+    """Planner pools only inside the candidate range, like reference SnapKV (fixed by A)."""
     raw = torch.zeros(1, 20)
     raw[0, 5] = 2
     raw[0, 16] = 100  # protected observation token; not a historical candidate
@@ -58,10 +58,11 @@ def test_observation_window_can_change_boundary_selection():
     history_pool = F.max_pool1d(raw[:, None, :16], 7, stride=1, padding=3)[:, 0]
     selected = (prec[0][0, :16] > 0).nonzero().flatten()
     assert selected.numel() == 1
-    # Current whole-prompt pooling leaks the window peak into positions 13..15.
-    assert selected.item() in (13, 14, 15)
-    assert history_pool[0, selected].item() == 0
-    assert history_pool.max().item() == 2
+    # The window peak no longer raises positions 13..15; the pick comes from
+    # the pooled neighbourhood of position 5, exactly as in reference SnapKV.
+    best = (history_pool[0] == history_pool[0].max()).nonzero().flatten().tolist()
+    assert selected.item() in best
+    assert selected.item() not in (13, 14, 15)
 
 
 @pytest.mark.parametrize('n', [1, 16, 32, 36, 128])
