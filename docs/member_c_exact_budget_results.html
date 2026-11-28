@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Member C · 精确 KV 字节预算实验</title>
+<style>
+body{margin:0;background:#f2f5f2;color:#223238;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1080px;margin:auto;padding:clamp(18px,5vw,54px) 24px 72px}
+h1{font-size:clamp(30px,4vw,45px);line-height:1.2;margin:7px 0 14px}h2{font-size:23px;line-height:1.35;margin:0 0 12px}
+p{margin:10px 0}section{background:#fff;border:1px solid #d6e1db;border-radius:10px;margin:22px 0;padding:clamp(14px,3vw,30px)}
+a{color:#176071}.muted{color:#475b63;font-size:14px}.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:9px 12px;text-align:right;border-bottom:1px solid #dce5df}
+th:first-child{text-align:left}thead{background:#e4eee9}.highlight{background:#e8f4ed}
+h3{font-size:18px;margin:22px 0 7px}
+pre{margin:6px 0 16px;padding:13px 15px;background:#edf3f0;white-space:pre-wrap;overflow-wrap:anywhere}
+mark{padding:1px 0;background:#f6e2a8;color:inherit}summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body><main>
+<header>
+<p class="muted">ELEC576 · Member C · LongBench PassageRetrieval-en</p>
+<h1>KV 缓存实验更新</h1>
+<p>这版改了两件事。选缓存时只用答题指令打分，比较方法时按 KV 实际需要存的数据计费。下面用第一道题和 512 档预算举例。</p>
+</header>
+<section>
+<h2>1. 打分只用答题指令</h2>
+<p>以前用输入末尾的 64 个 token 给前面的 KV 位置打分。以第 1 题为例，模型看到的这段文字既有摘要的最后一句，也有答题指令和聊天模板。黄色部分是答题指令。</p>
+<h3>以前用到的 64 个 token</h3>
+<pre id="before-w64" lang="en"><span>&quot; as it is not mentioned in the Scriptures, and condemns any heresies that go against this belief.
+
+<mark>Please enter the number of the paragraph that the abstract is from. The answer format must be like &quot;Paragraph 1&quot;, &quot;Paragraph 2&quot;, etc.</mark>
+
+The answer is: &lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+</span></pre>
+<h3>现在用到的 31 个 token</h3>
+<pre id="instruction-only" lang="en"><span>Please enter the number of the paragraph that the abstract is from. The answer format must be like &quot;Paragraph 1&quot;, &quot;Paragraph 2&quot;, etc.
+
+</span></pre>
+<p>现在只有这两句直接参与打分，减少了摘要尾部和模板文字对选位的直接影响。模型仍先读完整输入。本轮四种压缩方法都保留开头 4 个、末尾 64 个位置，因此变的是<strong>谁来打分</strong>，这两处保护范围保持相同。</p>
+</section>
+<section>
+<h2>2. 512 和 1,024 表示能用多少字节</h2>
+<p>以 512 档为例，SnapKV 留下 512 个位置，每个位置的 Key 和 Value 都用 FP16。四种压缩方法用这笔钱作共同上限，换算到整个模型是 <strong>14 MiB</strong>。1,024 档同理，上限是 <strong>28 MiB</strong>。</p>
+<p>A-only 会让有些 head 多留、有些 head 少留。B-only 会把部分位置改用 INT8 或 INT4，每个低精度位置花的字节更少，所以同一个 head 能留超过 512 个位置。A+B 同时使用这两个办法。</p>
+<div class="scroll"><table>
+<thead><tr><th scope="col">512 档每个 head 留下的位置</th><th scope="col">保护位置<br>FP16</th><th scope="col">其余 FP16</th><th scope="col">INT8</th><th scope="col">INT4</th><th scope="col">总数</th></tr></thead>
+<tbody><tr><th scope="row">SnapKV</th><td>68</td><td>444</td><td>0</td><td>0</td><td>512</td></tr>
+<tr class="highlight"><th scope="row">B-only</th><td>68</td><td>222</td><td>195</td><td>352</td><td><strong>837</strong></td></tr></tbody>
+</table></div>
+<p>低精度的值还要带上每组的量化参数。最后一组即使没装满，也要为整组参数付费。旧算法把这笔费用平均摊开，512 档的 B-only 每个 head 会留 842 个位置，整模型每道题超出 42 KiB。这版在选位置时就把这笔费用算进去，改为留 837 个，估算用量是 <strong>13.962 MiB</strong>，在 14 MiB 上限内。</p>
+</section>
+<section>
+<h2>3. 分开记录缓存约占多少、显存实际占多少</h2>
+<p>表中的 KV 占用按保留的数值和量化参数算出，表示把它们紧凑存放时需要的空间。我们目前用掩码模拟淘汰，用量化再反量化模拟低精度。实际运行仍保留完整形状的 KV 张量，这批题上平均占 <strong>344.76 MiB</strong>。</p>
+</section>
+<section>
+<h2>改动后，20 道题答对了多少？</h2>
+<p>同一批 20 道调参题，模型是 Qwen2.5-1.5B-Instruct。Full FP16 使用完整缓存，两列引用同一次基线结果。</p>
+<div class="scroll"><table>
+<thead><tr><th rowspan="2" scope="col">方法</th><th colspan="2" scope="colgroup">512 档 · 14 MiB</th><th colspan="2" scope="colgroup">1,024 档 · 28 MiB</th></tr>
+<tr><th scope="col">正确率</th><th scope="col">估算 KV 占用</th><th scope="col">正确率</th><th scope="col">估算 KV 占用</th></tr></thead>
+<tbody>
+<tr><th scope="row">Full FP16</th><td>7/20（35%）</td><td>344.76 MiB</td><td>7/20（35%）</td><td>344.76 MiB</td></tr>
+<tr><th scope="row">SnapKV</th><td>7/20（35%）</td><td>14.000 MiB</td><td>7/20（35%）</td><td>28.000 MiB</td></tr>
+<tr><th scope="row">A-only · 熵预算</th><td>6/20（30%）</td><td>13.986 MiB</td><td>7/20（35%）</td><td>27.986 MiB</td></tr>
+<tr><th scope="row">B-only · 混合精度</th><td>7/20（35%）</td><td>13.962 MiB</td><td>7/20（35%）</td><td>27.989 MiB</td></tr>
+<tr class="highlight"><th scope="row">A+B · 熵预算与混合精度</th><td>9/20（45%）</td><td>13.972 MiB</td><td>7/20（35%）</td><td>27.972 MiB</td></tr>
+</tbody></table></div>
+<p><strong>14 MiB 档 A+B 答对 9/20（45%），在这批题上最高。</strong> 28 MiB 档四种压缩方法答对了相同的 7 道题。两档共 160 条压缩预测，逐题检查均在字节上限内。这个表用于调参，正式比较使用固定的 180 道留出题。</p>
+</section>
+<section>
+<details><summary>复现实验与统计</summary>
+<p>14 MiB 档 A+B 与 B-only、A-only 的双侧精确 McNemar 检验分别为 0.625 和 0.375。这 20 题还不足以确认方法间的优势。</p>
+<p>下面是 A+B 的 512 档运行命令。熵参数为 0.5，混合精度字节按 50% / 25% / 25% 分档。</p>
+<pre><code>python scripts/run_eval.py --method a_plus_b --alpha 0.5 --budget 512 --window 64 --score-window instruction --budget-accounting exact --split tune --device cuda --out results/a_plus_b_exact_512.jsonl</code></pre>
+<p class="muted">模型 revision <code>989aa7980e4cf806f80c7fef2b1adb7bc71aa306</code>。FP16，greedy decoding，最多生成 32 token，prefill 分块为 128。</p>
+<p><a href="member_c_evaluation.md">原实验记录</a> · <a href="https://github.com/Goodjuices/Entropy-Guided-Mixed-Precision-KV-Cache-Compression/pull/2">Member D 的字节核算说明</a></p>
+</details>
+</section>
+</main></body></html>

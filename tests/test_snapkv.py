@@ -190,3 +190,26 @@ def test_chunked_generation_matches_reference(tiny_model):
     compressed, _ = generate(model, Tokenizer(), ids, make_config('snapkv', budget_per_head=40), 6)
     original, _ = generate(tiny_model, Tokenizer(), ids, make_config('snapkv', budget_per_head=40), 6)
     assert compressed == original
+
+
+
+def test_observation_span_uses_original_causal_positions():
+    torch.manual_seed(576)
+    q = torch.randn(1, 2, 8, 4)
+    k = torch.randn(1, 1, 8, 4)
+    start, end = 2, 5
+    logits = q[..., start:end, :] @ k.transpose(-1, -2) * 0.5
+    future = torch.arange(8)[None, :] > torch.arange(start, end)[:, None]
+    want = logits.masked_fill(future, -torch.inf).softmax(-1).sum(-2).mean(1)
+    STATE.observation_span = (start, end)
+    STATE.capture(0, q, k, 2, 0.5)
+    torch.testing.assert_close(STATE.raw_scores[0], want)
+
+
+def test_exact_planner_preserves_protection_and_budget():
+    raw = [torch.rand(2, 1500)]
+    cfg = make_config("b_only", window=64, budget_per_head=512, exact_budget=True)
+    [precision], stats = build_plan(raw, cfg, head_dim=128)
+    assert bool((precision[:, :4] == 16).all() and (precision[:, -64:] == 16).all())
+    assert stats["tier_tokens"] == {"fp16": 580, "int8": 390, "int4": 704}
+    assert stats["used_units"] == 1021.1875 and not stats["over_budget"]

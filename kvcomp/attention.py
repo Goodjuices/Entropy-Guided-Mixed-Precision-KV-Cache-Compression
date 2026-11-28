@@ -26,8 +26,21 @@ class KVCompState:
     def reset(self):
         self.mode = "off"        # "off" | "capture" | "masked"
         self.window = 32
+        self.observation_span = None
         self.raw_scores = {}     # layer_idx -> [H_kv, N] float32
         self.keep = {}           # layer_idx -> [H_kv, N] bool
+
+    def capture(self, layer, query, key, groups, scaling):
+        if self.observation_span is None:
+            width = min(self.window, query.shape[-2])
+            scores = window_scores(query[..., -width:, :], key, groups, scaling)
+        else:
+            start, end = self.observation_span
+            # Cropping Keys at end gives window_scores the original causal
+            # positions for this span. Subsequent positions receive zero mass.
+            scores = window_scores(query[..., start:end, :], key[..., :end, :], groups, scaling)
+            scores = F.pad(scores, (0, key.shape[-2] - end))
+        self.raw_scores[layer] = scores
 
 
 STATE = KVCompState()
@@ -55,8 +68,7 @@ def kvcomp_attention(module, query, key, value, attention_mask, dropout=0.0, sca
     if STATE.mode == "capture" and q_len > 1:
         if kv_len != q_len:
             raise RuntimeError("capture mode expects the whole prompt in one forward pass with an empty cache")
-        w = min(STATE.window, q_len)
-        STATE.raw_scores[layer] = window_scores(query[:, :, -w:], key, n_rep, scaling)
+        STATE.capture(layer, query, key, n_rep, scaling)
 
     mask = attention_mask
     if mask is not None:
