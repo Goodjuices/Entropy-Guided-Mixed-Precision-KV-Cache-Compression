@@ -37,7 +37,24 @@ Budget 512 is always kept. Total: 20 runs, 400 inferences.
 
 ## Results (fill in after each step)
 
-- D1: ...
-- D2: ...
-- D3: ...
+- D1: `instruction`. Over 4 methods x budget 512 on the 20 tuning examples: `tail` 21/80 correct,
+  31/80 agree with Full; `instruction` 29/80 correct, 52/80 agree with Full.
+  Code 7a649b8 (includes pooling fix 8f4b040), 155 tests passed, every prediction within the byte cap.
+  Per method (correct / agree): snapkv 5/4 -> 7/16, a_only 4/5 -> 6/5, b_only 6/15 -> 7/18, a_plus_b 6/7 -> 9/13.
+- D2: alpha = 0.25. Over a_only + a_plus_b at budget 512 with instruction scoring (out of 40):
+  alpha 0.25: 15 correct, 30 agree with Full; alpha 0.5: 15 correct, 18 agree; alpha 1.0: 1 correct, 6 agree.
+  Tie on correct count broken by agreement with Full. Accuracy and agreement fall as alpha grows;
+  the best value is at the lower end of the tested range. Code 7a649b8.
+- D3: keep 1,024. At 1,024, predictions differ from Full on 2/20 examples (snapkv, a_only, b_only)
+  and 3/20 (a_plus_b), which meets the rule. At 256 (correct / agree with Full): snapkv 5/4,
+  a_only 1/2, b_only 9/17, a_plus_b 7/6.
+- Final settings and commit: `--score-window instruction`, alpha = 0.25 for a_only and a_plus_b,
+  budgets 512 and 1,024, all fixed settings above. Code 7a649b8 (includes pooling fix 8f4b040).
+
+## Amendment before any held-out compressed run (Nov 28, 2026)
+
+After seeing the tuning results, and before running any compressed method on the 180 held-out
+examples, the team adds budget 256 as a **secondary** analysis, because the methods differ most at
+this budget on the tuning set. Budgets 512 and 1,024 remain the primary comparison defined by this
+protocol. Results at 256 are reported separately and labelled as a post-tuning addition.
 - Final settings and commit: ...
