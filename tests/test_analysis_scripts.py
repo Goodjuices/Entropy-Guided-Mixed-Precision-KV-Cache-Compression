@@ -77,4 +77,35 @@ def test_gold_char_span():
 def test_spearman():
     assert rank_avg([10, 20, 20, 5]).tolist() == [2.0, 3.5, 3.5, 1.0]
     assert spearman([1, 2, 3, 4], [8, 6, 4, 2]) == pytest.approx(-1.0)
+
+
+
+def test_abstract_char_span():
+    from head_analysis import abstract_char_span
+    instr = "Please enter the number of the paragraph."
+    text = ("Paragraph 1: a.\n\nThe following is an abstract.\n\nThe abstract text.\n\n"
+            + instr + "\n\nThe answer is: ")
+    s, e = abstract_char_span(text, instr)
+    assert text[s:e].strip() == "The abstract text."
+
+
+def test_summarize_runs_on_synthetic_rows(capsys):
+    from head_analysis import summarize
+    rng = __import__("numpy").random.default_rng(0)
+    rows = []
+    for ex in range(3):
+        for layer in range(6):
+            for head in range(2):
+                r = dict(example=f"e{ex}", layer=layer, head=head, entropy=float(rng.uniform(3, 8)))
+                for reg in ("gold", "abstract"):
+                    r[f"{reg}_lift"] = float(rng.uniform(0, 3))
+                for c in ("snapkv", "a_only_0.5"):
+                    r[f"budget_{c}"] = float(rng.uniform(100, 900))
+                    r[f"cand_kept_{c}"] = 0.04
+                    r[f"gold_kept_{c}"] = float(rng.uniform(0, 0.1))
+                    r[f"abstract_kept_{c}"] = float(rng.uniform(0, 1))
+                rows.append(r)
+    summarize(rows, ["snapkv", "a_only_0.5"])
+    out = capsys.readouterr().out
+    assert "Hypothesis check" in out and "low-entropy" in out
     

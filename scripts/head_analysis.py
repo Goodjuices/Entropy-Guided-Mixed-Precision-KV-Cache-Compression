@@ -1,11 +1,16 @@
-"""Which KV heads find the answer, how entropy ranks them, and what each method keeps there.
+"""Where each KV head looks, how entropy ranks it, and what each method keeps there.
 
 Runs ONE full prefill per tuning example (no generation), captures the instruction-window
 scores of all 56 KV heads, and for every head records
   * entropy H of its raw scores over the candidate tokens (what component A uses);
-  * gold share: the fraction of its candidate attention that falls on the gold paragraph
-    (high gold share = a "retrieval head" for this task);
-  * for each method: the head's budget and the fraction of gold-paragraph tokens it keeps.
+  * for two regions -- the gold paragraph and the abstract (the "question") -- the share of
+    the head's candidate attention that falls on the region, and the LIFT: share divided by
+    the region's share of candidate tokens (1 = no preference, as with uniform attention);
+  * for each method: the head's budget and the fraction of candidate, gold-paragraph and
+    abstract tokens it keeps.
+
+Hypothesis under test: low-entropy heads concentrate on the abstract (lift >> 1), and
+component A, by cutting their budget, keeps fewer abstract tokens in exactly those heads.
 
     python scripts/head_analysis.py --device cuda --out results/head_analysis.csv
 
@@ -24,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 ABSTRACT_MARKER = "The following is an abstract."
+REGIONS = ("gold", "abstract")
 
 
 def gold_char_span(rendered, k):
@@ -37,6 +43,22 @@ def gold_char_span(rendered, k):
     start = starts[0]
     nxt = re.compile(r"Paragraph \d+: ").search(rendered, start + len(head), ctx_end)
     return start, (nxt.start() if nxt else ctx_end)
+
+
+def abstract_char_span(rendered, instruction):
+    """[start, end) characters of the abstract: after the abstract marker, before the instruction."""
+    start = rendered.rindex(ABSTRACT_MARKER) + len(ABSTRACT_MARKER)
+    end = rendered.rindex(instruction)
+    if not start < end:
+        raise ValueError("abstract not found between the marker and the answer instruction")
+    return start, end
+
+
+def char_to_token_span(offsets, cs, ce):
+    toks = [i for i, (a, b) in enumerate(offsets) if a < ce and b > cs]
+    if not toks:
+        raise ValueError("no tokens overlap the character span")
+    return toks[0], toks[-1] + 1
 
 
 def rank_avg(x):
@@ -55,15 +77,16 @@ def rank_avg(x):
 
 
 def spearman(a, b):
-    ra, rb = rank_avg(a), rank_avg(b)
-    return float(np.corrcoef(ra, rb)[0, 1])
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    ok = ~(np.isnan(a) | np.isnan(b))
+    return float(np.corrcoef(rank_avg(a[ok]), rank_avg(b[ok]))[0, 1])
 
 
 def main(argv=None):
     import torch
 
     from eval.data import load_examples, load_split
-    from eval.prompt import _messages, build_input_ids, instruction_span
+    from eval.prompt import ANSWER_INSTRUCTION, _messages, build_input_ids, instruction_span
     from kvcomp import make_config
     from kvcomp.attention import STATE
     from kvcomp.planner import build_plan
@@ -79,7 +102,6 @@ def main(argv=None):
     ap.add_argument("--device", default=None)
     ap.add_argument("--budget", type=int, default=512)
     ap.add_argument("--window", type=int, default=64)
-    ap.add_argument("--top", type=int, default=5, help="number of retrieval heads to show")
     ap.add_argument("--out", default=str(ROOT / "results/head_analysis.csv"))
     args = ap.parse_args(argv)
 
@@ -109,11 +131,16 @@ def main(argv=None):
         enc = tok(rendered, add_special_tokens=False, return_offsets_mapping=True)
         if enc["input_ids"] != ids[0].tolist():
             raise ValueError("re-tokenized prompt does not match the evaluated prompt")
-        k = gold_paragraph(ex)
-        cs, ce = gold_char_span(rendered, k)
-        gold_tok = [i for i, (a, b) in enumerate(enc["offset_mapping"]) if a < ce and b > cs]
+        offsets = enc["offset_mapping"]
         c0, c1 = 4, n - args.window
-        g0, g1 = max(gold_tok[0], c0), min(gold_tok[-1] + 1, c1)
+        k = gold_paragraph(ex)
+        spans = {"gold": char_to_token_span(offsets, *gold_char_span(rendered, k)),
+                 "abstract": char_to_token_span(offsets, *abstract_char_span(rendered, ANSWER_INSTRUCTION))}
+        # only the part of each region that is a candidate (not protected) can be evicted
+        spans = {r: (max(s, c0), min(e, c1)) for r, (s, e) in spans.items()}
+        sizes = {r: max(0, e - s) for r, (s, e) in spans.items()}
+        if sizes["gold"] == 0:
+            raise ValueError(f"gold paragraph of {ex['_id']} is outside the candidate range")
 
         STATE.reset()
         STATE.window = args.window
@@ -127,22 +154,43 @@ def main(argv=None):
             STATE.reset()
 
         ent = torch.stack([head_entropy(r, c0, c1) for r in raw]).cpu().numpy()
-        share = torch.stack([r[:, g0:g1].sum(-1) / r[:, c0:c1].sum(-1).clamp_min(1e-12)
-                             for r in raw]).cpu().numpy()
+        total = torch.stack([r[:, c0:c1].sum(-1).clamp_min(1e-12) for r in raw])
+        share = {}
+        for reg, (s, e) in spans.items():
+            if sizes[reg] == 0:
+                share[reg] = np.full((n_layers, n_kv), np.nan)
+            else:
+                share[reg] = (torch.stack([r[:, s:e].sum(-1) for r in raw]) / total).cpu().numpy()
+
+        def kept_frac(prec, s, e):
+            if e <= s:
+                return np.full((n_layers, n_kv), np.nan)
+            return torch.stack([(p[:, s:e] > 0).float().mean(-1) for p in prec]).cpu().numpy()
+
         plans = {}
         for name, cfg in configs.items():
             prec, st = build_plan(raw, cfg, head_dim=head_dim)
-            kept = torch.stack([(p[:, g0:g1] > 0).float().mean(-1) for p in prec]).cpu().numpy()
-            plans[name] = (np.asarray(st["head_budget_units"]), kept)
+            plans[name] = dict(budget=np.asarray(st["head_budget_units"]),
+                               cand=kept_frac(prec, c0, c1),
+                               **{reg: kept_frac(prec, *spans[reg]) for reg in REGIONS})
+
+        n_cand = c1 - c0
         for l in range(n_layers):
             for h in range(n_kv):
-                row = dict(example=ex["_id"], gold=k, n_tokens=n, gold_tokens=g1 - g0,
-                           layer=l, head=h, entropy=float(ent[l, h]), gold_share=float(share[l, h]))
-                for name, (bud, kept) in plans.items():
-                    row[f"budget_{name}"] = float(bud[l, h])
-                    row[f"gold_kept_{name}"] = float(kept[l, h])
+                row = dict(example=ex["_id"], gold=k, n_tokens=n, n_candidates=n_cand,
+                           layer=l, head=h, entropy=float(ent[l, h]))
+                for reg in REGIONS:
+                    row[f"{reg}_tokens"] = sizes[reg]
+                    row[f"{reg}_share"] = float(share[reg][l, h])
+                    row[f"{reg}_lift"] = float(share[reg][l, h] / (sizes[reg] / n_cand)) if sizes[reg] else np.nan
+                for name, p in plans.items():
+                    row[f"budget_{name}"] = float(p["budget"][l, h])
+                    row[f"cand_kept_{name}"] = float(p["cand"][l, h])
+                    for reg in REGIONS:
+                        row[f"{reg}_kept_{name}"] = float(p[reg][l, h])
                 rows.append(row)
-        print(f"{ex['_id'][:8]}  {n} tokens  gold paragraph {k} ({g1 - g0} tokens)")
+        print(f"{ex['_id'][:8]}  {n} tokens  gold paragraph {k} ({sizes['gold']} tokens)  "
+              f"abstract {sizes['abstract']} candidate tokens")
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     with open(args.out, "w", newline="", encoding="utf-8") as f:
@@ -150,43 +198,57 @@ def main(argv=None):
         w.writeheader()
         w.writerows(rows)
     print(f"\nwrote {len(rows)} rows to {args.out}\n")
-    summarize(rows, list(configs), args.top)
+    summarize(rows, list(configs))
 
 
-def summarize(rows, config_names, top=5):
-    ent = np.array([r["entropy"] for r in rows])
-    share = np.array([r["gold_share"] for r in rows])
-    print(f"Spearman(entropy, gold share) over all example-head pairs: {spearman(ent, share):+.3f}")
-    per_ex = []
-    for ex in sorted({r["example"] for r in rows}):
-        sub = [r for r in rows if r["example"] == ex]
-        per_ex.append(spearman([r["entropy"] for r in sub], [r["gold_share"] for r in sub]))
-    print(f"  mean of per-example correlations: {np.mean(per_ex):+.3f} "
-          f"(negative in {sum(c < 0 for c in per_ex)}/{len(per_ex)} examples)")
+def summarize(rows, config_names):
+    col = lambda key, sub=rows: np.array([float(r[key]) for r in sub])
+    ent = col("entropy")
 
-    heads = sorted({(r["layer"], r["head"]) for r in rows})
-    stats = {}
-    for lh in heads:
-        sub = [r for r in rows if (r["layer"], r["head"]) == lh]
-        stats[lh] = {key: np.mean([r[key] for r in sub]) for key in sub[0] if key not in ("example",)}
-    ent_rank = dict(zip(heads, rank_avg([stats[lh]["entropy"] for lh in heads])))
-    by_share = sorted(heads, key=lambda lh: -stats[lh]["gold_share"])
-    ret = by_share[:top]
+    print("1) Does entropy track where a head looks?  Spearman over all example-head pairs")
+    for reg in REGIONS:
+        print(f"   entropy vs {reg:8s} lift: {spearman(ent, col(f'{reg}_lift')):+.3f}")
 
-    print(f"\nTop {top} retrieval heads (highest mean gold share); entropy rank 1 = lowest of {len(heads)}")
-    print(f"{'layer.head':10s} {'gold share':>10s} {'entropy':>8s} {'H rank':>7s} "
-          + " ".join(f"{('budget ' + c):>18s}" for c in config_names))
-    for lh in ret:
-        s = stats[lh]
-        print(f"{f'{lh[0]}.{lh[1]}':10s} {s['gold_share']:10.3f} {s['entropy']:8.2f} {ent_rank[lh]:7.0f} "
-              + " ".join(f"{s['budget_' + c]:18.0f}" for c in config_names))
+    # Heads split into thirds by their mean entropy over the examples
+    heads = sorted({(int(r["layer"]), int(r["head"])) for r in rows})
+    by_head = {lh: [r for r in rows if (int(r["layer"]), int(r["head"])) == lh] for lh in heads}
+    mean_ent = {lh: col("entropy", by_head[lh]).mean() for lh in heads}
+    ordered = sorted(heads, key=lambda lh: mean_ent[lh])
+    third = len(heads) // 3
+    groups = {"low-entropy": ordered[:third], "middle": ordered[third:len(heads) - third],
+              "high-entropy": ordered[len(heads) - third:]}
 
-    print("\nShare of gold-paragraph tokens kept (mean over examples)")
-    print(f"{'method':16s} {'all heads':>10s} {f'top {top} retrieval':>16s}")
+    def grp(lh_list):
+        return [r for lh in lh_list for r in by_head[lh]]
+
+    print("\n2) Head groups (thirds by mean entropy): where they look, and their budgets")
+    print(f"   {'group':13s} {'heads':>5s} {'layers':>12s} {'entropy':>8s} {'gold lift':>10s} "
+          f"{'abstr lift':>11s} " + " ".join(f"{'bud ' + c:>17s}" for c in config_names))
+    for g, lhs in groups.items():
+        sub = grp(lhs)
+        layers = sorted({lh[0] for lh in lhs})
+        print(f"   {g:13s} {len(lhs):5d} {f'{layers[0]}-{layers[-1]}':>12s} {col('entropy', sub).mean():8.2f} "
+              f"{np.nanmean(col('gold_lift', sub)):10.2f} {np.nanmean(col('abstract_lift', sub)):11.2f} "
+              + " ".join(f"{col('budget_' + c, sub).mean():17.0f}" for c in config_names))
+
+    print("\n3) Share of tokens kept: all candidates / gold paragraph / abstract")
+    print(f"   {'method':15s} {'group':13s} {'all':>7s} {'gold':>7s} {'abstract':>9s} {'gold enrich':>12s} {'abstr enrich':>13s}")
     for c in config_names:
-        all_kept = np.mean([r[f"gold_kept_{c}"] for r in rows])
-        ret_kept = np.mean([r[f"gold_kept_{c}"] for r in rows if (r["layer"], r["head"]) in ret])
-        print(f"{c:16s} {all_kept:10.1%} {ret_kept:16.1%}")
+        for g, sub in (("all heads", rows), *((g, grp(lhs)) for g, lhs in groups.items())):
+            a = np.nanmean(col(f"cand_kept_{c}", sub))
+            gk = np.nanmean(col(f"gold_kept_{c}", sub))
+            ak = np.nanmean(col(f"abstract_kept_{c}", sub))
+            print(f"   {c:15s} {g:13s} {a:7.1%} {gk:7.1%} {ak:9.1%} {gk / a:12.2f} {ak / a:13.2f}")
+
+    print("\n   Hypothesis check (low-entropy heads):")
+    low = grp(groups["low-entropy"])
+    lift = np.nanmean(col("abstract_lift", low))
+    snap = np.nanmean(col("abstract_kept_snapkv", low))
+    print(f"   (a) abstract lift of low-entropy heads = {lift:.2f}  (hypothesis needs >> 1)")
+    for c in config_names:
+        if c != "snapkv":
+            print(f"   (b) abstract kept in low-entropy heads: snapkv {snap:.1%} -> {c} "
+                  f"{np.nanmean(col(f'abstract_kept_{c}', low)):.1%}")
 
 
 if __name__ == "__main__":
