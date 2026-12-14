@@ -1,9 +1,10 @@
 # Entropy-Guided Mixed-Precision KV Cache Compression
 
 ELEC / COMP 576 final project. Training-free KV cache compression for
-Qwen2.5-1.5B-Instruct on LongBench PassageRetrieval-en:
+Qwen2.5-1.5B-Instruct and Llama 3.2-3B-Instruct on LongBench PassageRetrieval-en.
+See the [native FP8 Llama experiment](docs/member_c_llama_fp8_results.md) for the extension and results.
 
-- **A – entropy budgets:** split the cache budget across the 56 KV heads in proportion to `exp(alpha * H)`, where `H` is each head's attention entropy.
+- **A – entropy budgets:** split the cache budget across the model's KV heads in proportion to `exp(alpha * H)`, where `H` is each head's attention entropy.
 - **B – precision tiers:** inside each head, keep top-ranked tokens in FP16, the next in INT8, the next in INT4, evict the rest.
 
 The five compared methods are presets of one code path:

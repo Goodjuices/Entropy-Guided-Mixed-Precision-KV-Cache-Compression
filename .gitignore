@@ -13,5 +13,6 @@ data/*
 !data/splits.json
 results/*
 !results/README.md
+!results/member_c_llama_fp8_results.json
 *.pt
 *.safetensors
