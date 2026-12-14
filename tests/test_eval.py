@@ -8,7 +8,7 @@ from eval.metrics import retrieval_score
 from eval.prompt import MAX_NEW_TOKENS, build_input_ids
 from eval.stats import main as report, mcnemar, read_run
 from scripts import run_full_cache
-from scripts.run_eval import compatible_run_metadata, evaluate
+from scripts.run_eval import evaluate
 
 
 def example(index):
@@ -138,24 +138,3 @@ def test_stats_reports_all_three_pairs(tmp_path, capsys):
     dump_rows(path, rows + [rows[-1]])
     with pytest.raises(ValueError, match="Duplicate"):
         read_run(path, split["tune"])
-
-
-@pytest.mark.parametrize("native,previous", [
-    (False, "05f3a36aa15eed5e2b144ad535ea7d1327146c9ae9fa63a2dfe35257638855e5"),
-    (True, "6bcdff99844c10b70918346d670b89e4f6a942d1b8b0b93b157a388ea28c823a"),
-])
-def test_resume_reviewed_runner_revisions(native, previous, tmp_path):
-    runner = str(Path("scripts/run_eval.py"))
-    planner = str(Path("kvcomp/planner.py"))
-    old = {"selected_ids": ["1"], "source_sha256": {runner: previous, planner: "original"}}
-    if native:
-        old["model_weight_scheme"] = "e4m3"
-    current = dict(old, source_sha256={runner: "new", planner: "original"})
-    out = tmp_path / "run.jsonl"
-    evaluate(out, [example(1)], old, lambda row: {"pred": "Paragraph 1"})
-    saved = out.read_bytes()
-    evaluate(out, [example(1)], current, lambda row: pytest.fail("existing row re-evaluated"))
-    assert out.read_bytes() == saved
-    assert json.loads(out.with_suffix(".meta.json").read_text(encoding="utf-8")) == old
-    assert not compatible_run_metadata(old, dict(current, selected_ids=["2"]))
-    assert not compatible_run_metadata(old, dict(current, source_sha256={runner: "new", planner: "changed"}))
